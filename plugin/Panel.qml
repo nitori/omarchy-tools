@@ -320,8 +320,9 @@ Panel {
   }
 
   function scrollCursorIntoView() {
-    var repeater = root.tab === "tools" ? ideRepeater : projectRepeater
-    var item = repeater.itemAt(root.rowIndex)
+    var item = root.tab === "projects" ? projectRepeater.itemAt(root.rowIndex)
+      : root.rowIndex < root.installedCount ? ideRepeater.itemAt(root.rowIndex)
+      : availableRepeater.itemAt(root.rowIndex - root.installedCount)
     if (!item) return
     var top = item.mapToItem(column, 0, 0).y
     var bottom = top + item.height
@@ -639,10 +640,32 @@ Panel {
             width: parent.width
             spacing: Style.space(2)
 
+            // root.ides lists the installed IDEs first, so the two halves keep
+            // its row numbers: the second starts where the first ends.
             Repeater {
               id: ideRepeater
-              model: root.ides
+              model: root.ides.slice(0, root.installedCount)
               IdeRow {}
+            }
+
+            // A line between what is installed and what could be.
+            Item {
+              visible: root.installedCount > 0 && root.installedCount < root.ides.length
+              width: parent.width
+              implicitHeight: Style.space(13)
+
+              PanelSeparator {
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                foreground: root.foreground
+              }
+            }
+
+            Repeater {
+              id: availableRepeater
+              model: root.ides.slice(root.installedCount)
+              IdeRow { offset: root.installedCount }
             }
           }
 
@@ -800,13 +823,16 @@ Panel {
     id: ideRow
     required property var modelData
     required property int index
+    // Where this row's list starts within root.ides.
+    property int offset: 0
+    readonly property int row: index + offset
     readonly property var ide: modelData
     readonly property bool busy: root.jobId === ide.id
     readonly property bool isInstalled: ide.installed !== ""
     readonly property bool armed: root.confirmRemoveId === ide.id
 
     width: parent ? parent.width : implicitWidth
-    hasCursor: root.cursorActive && root.tab === "tools" && root.rowIndex === index
+    hasCursor: root.cursorActive && root.tab === "tools" && root.rowIndex === row
     foreground: root.foreground
     implicitHeight: ideLabels.implicitHeight + Style.spacing.rowPaddingX
 
@@ -814,8 +840,8 @@ Panel {
       anchors.fill: parent
       hoverEnabled: true
       cursorShape: Qt.PointingHandCursor
-      onEntered: { root.cursorActive = true; root.rowIndex = ideRow.index }
-      onClicked: root.activate(ideRow.index)
+      onEntered: { root.cursorActive = true; root.rowIndex = ideRow.row }
+      onClicked: root.activate(ideRow.row)
     }
 
     RowLayout {
