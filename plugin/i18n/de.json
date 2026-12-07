@@ -4,8 +4,14 @@
   "tab.tools": "Tools",
   "tab.projects": "Projekte",
   "summary.loading": "Wird geladen …",
-  "summary.installed": { "one": "%1 IDE installiert", "other": "%1 IDEs installiert" },
-  "summary.updates": { "one": "%1 Update verfügbar", "other": "%1 Updates verfügbar" },
+  "summary.installed": {
+    "one": "%1 IDE installiert",
+    "other": "%1 IDEs installiert"
+  },
+  "summary.updates": {
+    "one": "%1 Update verfügbar",
+    "other": "%1 Updates verfügbar"
+  },
   "status.available": "%1 · %2",
   "status.notInstalled": "Nicht installiert",
   "status.installed": "Installiert · %1",
@@ -28,7 +34,37 @@
   "size.gb": "%1 GB",
   "size.mb": "%1 MB",
   "ago.now": "gerade eben",
-  "ago.minutes": { "one": "vor %1 Min.", "other": "vor %1 Min." },
-  "ago.hours": { "one": "vor %1 Stunde", "other": "vor %1 Stunden" },
-  "ago.days": { "one": "vor %1 Tag", "other": "vor %1 Tagen" }
+  "ago.minutes": {
+    "one": "vor %1 Min.",
+    "other": "vor %1 Min."
+  },
+  "ago.hours": {
+    "one": "vor %1 Stunde",
+    "other": "vor %1 Stunden"
+  },
+  "ago.days": {
+    "one": "vor %1 Tag",
+    "other": "vor %1 Tagen"
+  },
+  "tab.settings": "Optionen",
+  "status.running": "Läuft · %1",
+  "status.runningUpdate": "Läuft · %1 → %2 verfügbar",
+  "action.closeFirst": "Erst die IDE schließen",
+  "heap.title": "Speicher",
+  "heap.hint": "So viel Arbeitsspeicher darf eine IDE höchstens nutzen. Gilt ab dem nächsten Start.",
+  "heap.allIdes": "Alle IDEs",
+  "heap.builtin": "Standard",
+  "heap.inherit": "Wie alle",
+  "options.edit": "Alle JVM-Optionen bearbeiten",
+  "options.more": {
+    "one": "%1 weitere Option",
+    "other": "%1 weitere Optionen"
+  },
+  "options.pending": "gilt nach dem ersten Start",
+  "clean.title": "Speicherplatz",
+  "clean.free": "%1 freigeben",
+  "clean.confirm": "Erneut klicken, um %1 zu löschen",
+  "clean.nothing": "Nichts aufzuräumen",
+  "clean.hint": "Caches und Plugins, die ältere Versionen hinterlassen haben. Einstellungen bleiben erhalten.",
+  "clean.kept": "%1 bleiben, bis die neue Version gestartet wurde, damit sie noch aus der alten importieren kann."
 }

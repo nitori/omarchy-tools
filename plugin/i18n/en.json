@@ -4,8 +4,14 @@
   "tab.tools": "Tools",
   "tab.projects": "Projects",
   "summary.loading": "Loading…",
-  "summary.installed": { "one": "%1 IDE installed", "other": "%1 IDEs installed" },
-  "summary.updates": { "one": "%1 update available", "other": "%1 updates available" },
+  "summary.installed": {
+    "one": "%1 IDE installed",
+    "other": "%1 IDEs installed"
+  },
+  "summary.updates": {
+    "one": "%1 update available",
+    "other": "%1 updates available"
+  },
   "status.available": "%1 · %2",
   "status.notInstalled": "Not installed",
   "status.installed": "Installed · %1",
@@ -28,7 +34,37 @@
   "size.gb": "%1 GB",
   "size.mb": "%1 MB",
   "ago.now": "just now",
-  "ago.minutes": { "one": "%1 min ago", "other": "%1 min ago" },
-  "ago.hours": { "one": "%1 hour ago", "other": "%1 hours ago" },
-  "ago.days": { "one": "%1 day ago", "other": "%1 days ago" }
+  "ago.minutes": {
+    "one": "%1 min ago",
+    "other": "%1 min ago"
+  },
+  "ago.hours": {
+    "one": "%1 hour ago",
+    "other": "%1 hours ago"
+  },
+  "ago.days": {
+    "one": "%1 day ago",
+    "other": "%1 days ago"
+  },
+  "tab.settings": "Settings",
+  "status.running": "Running · %1",
+  "status.runningUpdate": "Running · %1 → %2 available",
+  "action.closeFirst": "Close the IDE first",
+  "heap.title": "Memory",
+  "heap.hint": "The most memory an IDE may use. Takes effect the next time it starts.",
+  "heap.allIdes": "All IDEs",
+  "heap.builtin": "Built-in",
+  "heap.inherit": "As all",
+  "options.edit": "Edit all JVM options",
+  "options.more": {
+    "one": "%1 more option",
+    "other": "%1 more options"
+  },
+  "options.pending": "applies after its first start",
+  "clean.title": "Disk space",
+  "clean.free": "Free %1",
+  "clean.confirm": "Click again to delete %1",
+  "clean.nothing": "Nothing to clean up",
+  "clean.hint": "Caches and plugins that older versions left behind. Settings are kept.",
+  "clean.kept": "%1 kept until the new version has been started, so it can still import from the old one."
 }

@@ -297,14 +297,43 @@ fn refuse_if_running(product: &Product) -> Res<()> {
     Ok(())
 }
 
-/// Brings a running IDE's window to the front. Only Hyprland is asked.
+/// Brings a running IDE's window to the front: the one used last, when it has
+/// several. Only Hyprland is asked.
 fn focus(wm_class: &str) -> bool {
-    Command::new("hyprctl")
-        .args(["dispatch", "focuswindow", &format!("class:^{wm_class}$")])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .is_ok_and(|output| output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "ok")
+    let hyprctl = |args: &[&str]| {
+        Command::new("hyprctl")
+            .args(args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+    };
+    let Some(clients) = hyprctl(&["clients", "-j"]).and_then(|text| serde_json::from_str::<Value>(&text).ok()) else {
+        return false;
+    };
+    let Some(address) = last_used_window(&clients, wm_class) else {
+        return false;
+    };
+
+    // Hyprland configured in Lua takes a Lua call; older ones the plain form.
+    let lua = format!("hl.dsp.focus({{ window = \"address:{address}\" }})");
+    let plain = format!("address:{address}");
+    [vec!["dispatch", lua.as_str()], vec!["dispatch", "focuswindow", plain.as_str()]]
+        .iter()
+        .any(|args| hyprctl(args).is_some_and(|reply| reply.trim() == "ok"))
+}
+
+fn last_used_window(clients: &Value, wm_class: &str) -> Option<String> {
+    clients
+        .as_array()?
+        .iter()
+        .filter(|client| client.get("class").and_then(Value::as_str) == Some(wm_class))
+        .min_by_key(|client| client.get("focusHistoryID").and_then(Value::as_i64).unwrap_or(i64::MAX))
+        .and_then(|client| client.get("address")?.as_str())
+        .filter(|address| address.starts_with("0x") && address[2..].chars().all(|c| c.is_ascii_hexdigit()))
+        .map(str::to_owned)
 }
 
 // ---- Commands --------------------------------------------------------------
@@ -681,6 +710,19 @@ mod tests {
             recent_entries(xml),
             vec![("$USER_HOME$/Sources/a & b".to_owned(), 200), ("/srv/old".to_owned(), 50)]
         );
+    }
+
+    #[test]
+    fn picks_the_window_used_last() {
+        let clients = json!([
+            { "class": "jetbrains-rustrover", "address": "0xaaa", "focusHistoryID": 4 },
+            { "class": "jetbrains-rustrover", "address": "0xbbb", "focusHistoryID": 1 },
+            { "class": "foot", "address": "0xccc", "focusHistoryID": 0 },
+            { "class": "jetbrains-clion", "address": "nonsense", "focusHistoryID": 0 },
+        ]);
+        assert_eq!(last_used_window(&clients, "jetbrains-rustrover"), Some("0xbbb".to_owned()));
+        assert_eq!(last_used_window(&clients, "jetbrains-clion"), None);
+        assert_eq!(last_used_window(&clients, "jetbrains-idea"), None);
     }
 
     #[test]

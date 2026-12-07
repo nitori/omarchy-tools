@@ -1,6 +1,6 @@
 # jbtools
 
-JetBrains IDEs in the Omarchy bar: install, update, launch and remove them, and reopen their recent projects. A small stand-in for the JetBrains Toolbox app, without the account features.
+JetBrains IDEs in the Omarchy bar: install, update, launch and remove them, see which are running, reopen their recent projects, set their JVM options, and free the space old versions leave behind. A small stand-in for the JetBrains Toolbox app, without the account features.
 
 - `src/` is the helper, a Rust CLI that does the work.
 - `plugin/` is the bar widget, an Omarchy shell plugin in QML that runs the helper and draws what it reports.
@@ -20,17 +20,21 @@ The plugin folder is a symlink, so the shell does not hot-reload edits to the QM
 
 Click the toolbox icon in the bar. Right-click checks for new versions.
 
+- **Tools** lists the IDEs. A dot marks one that is running: clicking it brings its window to the front, and it cannot be updated or removed until it is closed.
+- **Projects** lists what the installed IDEs opened last.
+- **Settings** sets the maximum memory for all IDEs or for one, opens the full list of JVM options in your editor (the pencil), and frees the caches and plugins of older versions.
+
 | Key | Does |
 |-----|------|
 | Up / Down | Move through the list |
-| Left / Right, `1`, `2` | Switch between Tools and Projects |
+| Left / Right, `1`, `2`, `3` | Switch between Tools, Projects and Settings |
 | Enter | Launch an installed IDE, install one that isn't, or open a project |
 | `u` | Update the IDE under the cursor |
 | Delete | Remove the IDE under the cursor (press twice) |
 | `c` | Cancel the running install |
 | `r` | Check for new versions |
 
-From a keybinding or script: `omarchy-shell jbtools toggle`, `omarchy-shell jbtools page projects`.
+From a keybinding or script: `omarchy-shell jbtools toggle`, `omarchy-shell jbtools page projects` (or `tools`, `settings`).
 
 ## Where things go
 
@@ -39,8 +43,19 @@ From a keybinding or script: `omarchy-shell jbtools toggle`, `omarchy-shell jbto
 | IDEs | `~/.local/share/jbtools/apps/<ide>/` |
 | Launcher entries | `~/.local/share/applications/jbtools-<ide>.desktop` |
 | Cached release feed, downloads in flight | `~/.cache/jbtools/` |
+| JVM options | `~/.config/jbtools/vmoptions/default.vmoptions` and `<ide>.vmoptions` |
 
 Removing an IDE leaves its own settings in `~/.config/JetBrains/` alone. Recent projects are read from there, for the IDEs jbtools installed.
+
+## JVM options
+
+One option per line, as in any `.vmoptions` file. An IDE's own file wins over `default.vmoptions` for the same setting. jbtools writes the result as a marked block at the end of the IDE's own options file (`~/.config/JetBrains/RustRover2026.3/rustrover64.vmoptions`) and leaves the rest of that file alone. They take effect the next time the IDE starts.
+
+For an IDE that has never been started the options wait: creating its settings folder early would stop it from offering to import settings from the previous version.
+
+## Cleaning up
+
+Each major version of an IDE keeps its own caches (`~/.cache/JetBrains/`) and plugins (`~/.local/share/JetBrains/`), and the old ones stay after an upgrade. `clean` removes those of versions older than the installed one. It never touches the settings in `~/.config/JetBrains/`, and it frees nothing until the installed version has been started once, so that version can still import settings and plugins from the old one.
 
 ## The helper
 
@@ -52,6 +67,11 @@ jbtools remove <ide>
 jbtools launch <ide>
 jbtools projects              one JSON object: recent projects, newest first
 jbtools open <ide> <path>
+jbtools clean [--dry-run]     free old versions' caches and plugins, or only report them
+jbtools vmoptions show        one JSON object: the heap and option count per scope
+jbtools vmoptions heap <default|ide> <size|none>     such as 4g or 2048m
+jbtools vmoptions edit <default|ide>                 open the options file in the editor
+jbtools vmoptions apply       write the options into each IDE's own file
 ```
 
 Install events look like this:
@@ -68,6 +88,8 @@ Downloads come only from `download.jetbrains.com`, and an archive whose checksum
 
 ## Not yet
 
-- Updating an IDE while it is running swaps its files underneath it; close it first.
+- The Settings tab is mouse only; the keyboard cursor covers Tools and Projects.
+- Focusing a running IDE's window works on Hyprland only; elsewhere the launcher is run again.
+- Caches of an IDE that was removed are not cleaned up.
 - A cancelled download starts over rather than resuming.
 - Only one install runs at a time.
