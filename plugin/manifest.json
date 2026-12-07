@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "id": "nitori.jbtools",
+  "name": "jbtools",
+  "version": "0.1.0",
+  "author": "nitori",
+  "license": "MIT",
+  "description": "Install, update and launch JetBrains IDEs and reopen their recent projects from the Omarchy bar.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "jbtools",
+    "description": "JetBrains IDEs: install, update, launch, and recent projects.",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
