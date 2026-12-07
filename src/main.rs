@@ -4,6 +4,10 @@
 //! along: `list` and `projects` print one object, the others print one event per line
 //! (`progress`, `phase`, `done`, `error`).
 
+mod clean;
+mod vmoptions;
+
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::process::CommandExt;
@@ -57,8 +61,10 @@ fn main() -> ExitCode {
         "launch" => launch(id, None),
         "open" => launch(id, Some(arg(2))),
         "projects" => projects(),
+        "clean" => clean::run(args.iter().any(|a| a == "--dry-run")),
+        "vmoptions" => vmoptions::run(&args[1..]),
         _ => {
-            eprintln!("usage: jbtools list [--offline] | install <ide> | update <ide> | remove <ide> | launch <ide> | projects | open <ide> <path>");
+            eprintln!("usage: jbtools list [--offline] | install <ide> | update <ide> | remove <ide> | launch <ide> | projects | open <ide> <path> | clean [--dry-run] | vmoptions ...");
             eprintln!("ides: {}", PRODUCTS.iter().map(|p| p.id).collect::<Vec<_>>().join(", "));
             return ExitCode::from(2);
         }
@@ -213,6 +219,10 @@ struct Installed {
     launcher: PathBuf,
     icon: Option<PathBuf>,
     wm_class: Option<String>,
+    /// The IDE's folder name in ~/.config/JetBrains and friends: "RustRover2026.3".
+    data_dir: Option<String>,
+    /// The name of its options file there: "rustrover64.vmoptions".
+    vm_options_file: Option<String>,
 }
 
 /// Reads the `product-info.json` every JetBrains IDE ships at its root.
@@ -246,6 +256,10 @@ fn installed_at(dir: &Path) -> Option<Installed> {
         launcher,
         icon: text(&info, "svgIconPath").and_then(inside).filter(|p| p.is_file()),
         wm_class: text(launch, "startupWmClass").map(|c| plain(&c)).filter(|c| !c.is_empty()),
+        data_dir: text(&info, "dataDirectoryName").filter(|name| file_name_only(name)),
+        vm_options_file: text(launch, "vmOptionsFilePath")
+            .and_then(|path| path.rsplit('/').next().map(str::to_owned))
+            .filter(|name| file_name_only(name)),
     })
 }
 
@@ -253,10 +267,51 @@ fn installed(id: &str) -> Option<Installed> {
     installed_at(&apps_dir().join(id))
 }
 
+/// A plain name, safe to join onto a folder.
+fn file_name_only(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains('/') && name == plain(name)
+}
+
+/// The IDEs with a process running out of their install folder.
+fn running() -> HashSet<String> {
+    let apps = apps_dir();
+    let mut ids = HashSet::new();
+    for entry in fs::read_dir("/proc").into_iter().flatten().filter_map(Result::ok) {
+        if !entry.file_name().to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(exe) = fs::read_link(entry.path().join("exe")) else {
+            continue;
+        };
+        if let Some(id) = exe.strip_prefix(&apps).ok().and_then(|rest| rest.components().next()) {
+            ids.insert(id.as_os_str().to_string_lossy().into_owned());
+        }
+    }
+    ids
+}
+
+fn refuse_if_running(product: &Product) -> Res<()> {
+    if running().contains(product.id) {
+        return Err(format!("{} is running. Close it first.", product.name));
+    }
+    Ok(())
+}
+
+/// Brings a running IDE's window to the front. Only Hyprland is asked.
+fn focus(wm_class: &str) -> bool {
+    Command::new("hyprctl")
+        .args(["dispatch", "focuswindow", &format!("class:^{wm_class}$")])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .is_ok_and(|output| output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "ok")
+}
+
 // ---- Commands --------------------------------------------------------------
 
 fn list(offline: bool) -> Res<()> {
     let (feed, error) = feed(offline);
+    let running = running();
     let ides: Vec<Value> = PRODUCTS
         .iter()
         .map(|product| {
@@ -273,6 +328,7 @@ fn list(offline: bool) -> Res<()> {
                 "latest": latest.as_ref().map(|l| l.version.clone()).unwrap_or_default(),
                 "size": latest.map(|l| l.size).unwrap_or(0),
                 "update": update,
+                "running": running.contains(product.id),
             })
         })
         .collect();
@@ -282,6 +338,8 @@ fn list(offline: bool) -> Res<()> {
 
 fn install(id: &str) -> Res<()> {
     let product = product(id)?;
+    // An update swaps the IDE's files; not underneath a running one.
+    refuse_if_running(product)?;
     let (feed, feed_error) = feed(false);
     let release = latest(&feed, product)
         .ok_or_else(|| feed_error.unwrap_or_else(|| format!("No Linux download listed for {}", product.name)))?;
@@ -333,6 +391,7 @@ fn install(id: &str) -> Res<()> {
 
     let now = installed(id).ok_or("Installed, but the IDE could not be read back")?;
     write_desktop_file(product, &now)?;
+    vmoptions::apply_all();
     emit(json!({ "event": "done", "id": id, "action": "install", "version": now.version }));
     Ok(())
 }
@@ -462,7 +521,7 @@ fn write_desktop_file(product: &Product, ide: &Installed) -> Res<()> {
 }
 
 fn remove(id: &str) -> Res<()> {
-    product(id)?;
+    refuse_if_running(product(id)?)?;
     let dir = apps_dir().join(id);
     if dir.exists() {
         fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -475,6 +534,14 @@ fn remove(id: &str) -> Res<()> {
 fn launch(id: &str, project: Option<&str>) -> Res<()> {
     product(id)?;
     let ide = installed(id).ok_or("Not installed")?;
+    vmoptions::apply_all();
+
+    // Already running and nothing to open: show its window instead.
+    if project.is_none() && running().contains(id) && ide.wm_class.as_deref().is_some_and(focus) {
+        emit(json!({ "event": "done", "id": id, "action": "focus" }));
+        return Ok(());
+    }
+
     let mut command = Command::new(&ide.launcher);
     if let Some(project) = project {
         if !Path::new(project).is_absolute() || !Path::new(project).exists() {
