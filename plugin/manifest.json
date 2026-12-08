@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "id": "nitori.discord",
+  "name": "Discord",
+  "version": "0.1.0",
+  "author": "nitori",
+  "license": "MIT",
+  "description": "Discord in the bar: a red count for mentions and DMs, and the voice state, in place of its own tray icon.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Discord",
+    "description": "Mentions, DMs and voice state from Discord.",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
