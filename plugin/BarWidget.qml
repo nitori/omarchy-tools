@@ -35,6 +35,8 @@ BarWidget {
   // For looking at a state with omarchy agent look: the helper stays off, so
   // it cannot overwrite count and icon with Discord's real ones.
   property bool preview: false
+  // The unread dot, as a share of the icon size.
+  property real dotScale: 0.5
 
   readonly property bool inVoice: icon === "connected" || icon === "speaking" || icon === "muted" || icon === "deafened"
   readonly property string countText: count > 99 ? "99+" : Commons.I18n.formatNumber(count, 0)
@@ -188,14 +190,14 @@ BarWidget {
       // so in a call it cannot be seen.
       Rectangle {
         visible: root.icon === "unread" && root.count === 0
-        readonly property real d: Math.max(4, Math.round(Style.bar.iconSize * 0.28))
+        readonly property real d: Math.max(5, Math.round(Style.bar.iconSize * root.dotScale))
         width: d
         height: d
         radius: d / 2
         x: Math.round(parent.width / 2 + Style.bar.iconSize / 2 - d * 0.7)
         y: Math.round(parent.height / 2 - Style.bar.iconSize / 2 - d * 0.3)
         color: button.foreground
-        border.width: Math.max(1, Math.round(d * 0.25))
+        border.width: Math.max(1, Math.round(d * 0.18))
         border.color: root.bar ? root.bar.background : Commons.Color.bar.background
       }
     }
