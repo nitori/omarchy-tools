@@ -1,0 +1,323 @@
+#!/usr/bin/env python3
+"""Watch Discord on the session bus and report what the bar widget shows.
+
+Prints one JSON object per line, and only when something changed:
+
+  {"count": 3}        mentions and unread DMs, from Discord's launcher badge
+  {"icon": "muted"}   what Discord's tray picture shows: plain, unread,
+                      connected, speaking, muted, deafened or unknown
+
+Discord reports mentions only through the Unity launcher badge
+(com.canonical.Unity.LauncherEntry), and everything else only by swapping its
+tray picture, without saying which state the picture means. So the picture is
+compared with the tray images shipped in Discord's own install.
+
+Standard library only; talks to the bus through busctl.
+"""
+
+import glob
+import json
+import os
+import struct
+import subprocess
+import sys
+import zlib
+
+ITEM_PREFIX = "discord_status_icon"
+WATCHER = ("org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher", "org.kde.StatusNotifierWatcher")
+SNI = "org.kde.StatusNotifierItem"
+IMAGE_DIR = "modules/discord_desktop_core-*/discord_desktop_core/app/images/systemtray/linux"
+STATES = {
+    "tray": "plain",
+    "tray-unread": "unread",
+    "tray-connected": "connected",
+    "tray-speaking": "speaking",
+    "tray-muted": "muted",
+    "tray-deafened": "deafened",
+}
+MAX_COUNT = 9999
+
+
+def busctl(*args, timeout=3):
+    try:
+        out = subprocess.run(
+            ["busctl", "--user", "--json=short", *args],
+            capture_output=True, text=True, timeout=timeout, check=True,
+        ).stdout
+        return json.loads(out)
+    except (subprocess.SubprocessError, OSError, ValueError):
+        return None
+
+
+# ---- PNG ---------------------------------------------------------------------
+
+def decode_png(blob):
+    """8-bit PNG to (width, height, RGBA bytes), or None for anything else."""
+    if blob[:8] != b"\x89PNG\r\n\x1a\n":
+        return None
+    pos, idat, plte, trns = 8, b"", b"", b""
+    width = height = depth = ctype = interlace = None
+    while pos + 8 <= len(blob):
+        length, kind = struct.unpack(">I4s", blob[pos:pos + 8])
+        data = blob[pos + 8:pos + 8 + length]
+        pos += 12 + length
+        if kind == b"IHDR":
+            width, height, depth, ctype, _, _, interlace = struct.unpack(">IIBBBBB", data)
+        elif kind == b"PLTE":
+            plte = data
+        elif kind == b"tRNS":
+            trns = data
+        elif kind == b"IDAT":
+            idat += data
+        elif kind == b"IEND":
+            break
+    channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}.get(ctype)
+    if depth != 8 or interlace != 0 or channels is None or not width or width * height > 512 * 512:
+        return None
+    try:
+        raw = zlib.decompress(idat)
+    except zlib.error:
+        return None
+    stride = width * channels
+    if len(raw) < height * (stride + 1):
+        return None
+    rows, prev = [], bytearray(stride)
+    for y in range(height):
+        start = y * (stride + 1)
+        kind, line = raw[start], bytearray(raw[start + 1:start + 1 + stride])
+        for i in range(stride):
+            a = line[i - channels] if i >= channels else 0
+            b = prev[i]
+            c = prev[i - channels] if i >= channels else 0
+            if kind == 1:
+                line[i] = (line[i] + a) & 255
+            elif kind == 2:
+                line[i] = (line[i] + b) & 255
+            elif kind == 3:
+                line[i] = (line[i] + ((a + b) >> 1)) & 255
+            elif kind == 4:
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                line[i] = (line[i] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
+        rows.append(line)
+        prev = line
+    rgba = bytearray()
+    for line in rows:
+        for x in range(width):
+            px = line[x * channels:(x + 1) * channels]
+            if ctype == 0:
+                rgba += bytes((px[0], px[0], px[0], 255))
+            elif ctype == 2:
+                rgba += bytes((*px, 255))
+            elif ctype == 3:
+                i = px[0]
+                rgb = plte[i * 3:i * 3 + 3] or b"\0\0\0"
+                rgba += rgb + bytes((trns[i] if i < len(trns) else 255,))
+            elif ctype == 4:
+                rgba += bytes((px[0], px[0], px[0], px[1]))
+            else:
+                rgba += px
+    return width, height, bytes(rgba)
+
+
+# ---- Telling the pictures apart ----------------------------------------------
+
+def argb_to_rgba(data):
+    """StatusNotifierItem pixmaps are ARGB32 in network byte order."""
+    out = bytearray(len(data))
+    out[0::4], out[1::4], out[2::4], out[3::4] = data[1::4], data[2::4], data[3::4], data[0::4]
+    return bytes(out)
+
+
+def difference(a, b):
+    """Mean difference per channel, with fully transparent pixels counted as equal."""
+    total = 0
+    for i in range(0, len(a), 4):
+        if a[i + 3] == 0 and b[i + 3] == 0:
+            continue
+        total += abs(a[i] - b[i]) + abs(a[i + 1] - b[i + 1]) + abs(a[i + 2] - b[i + 2]) + abs(a[i + 3] - b[i + 3])
+    return total / len(a)
+
+
+def by_colour(rgba):
+    """A guess from the colours alone, for pictures no shipped image matches."""
+    white = red = green = 0
+    for i in range(0, len(rgba), 4):
+        r, g, b, a = rgba[i:i + 4]
+        if a < 128:
+            continue
+        hi, lo = max(r, g, b), min(r, g, b)
+        if hi - lo < 64:
+            white += 1
+        elif r == hi and g < r * 0.6:
+            red += 1
+        elif g == hi:
+            green += 1
+    if green > 200:
+        return "speaking"
+    if green > 40:
+        return "connected"
+    if red > 20:
+        # The unread logo is whole; the muted and deafened symbols are small.
+        return "unread" if white > 200 else "muted"
+    return "plain" if white > 40 else "unknown"
+
+
+def classify(width, height, rgba, references):
+    best, best_diff = None, None
+    for name, (w, h, ref) in references.items():
+        if (w, h) != (width, height):
+            continue
+        d = difference(rgba, ref)
+        if best_diff is None or d < best_diff:
+            best, best_diff = name, d
+    if best is not None and best_diff < 4:
+        return STATES.get(best, "unknown")
+    return by_colour(rgba)
+
+
+# ---- Finding Discord ---------------------------------------------------------
+
+class Discord:
+    def __init__(self):
+        self.service = None   # bus name of Discord's tray item
+        self.path = None
+        self.owner = None     # its unique name, which signals carry as sender
+        self.references = {}
+        self.image_dir = None
+
+    def find(self):
+        self.service = self.path = self.owner = None
+        reply = busctl("get-property", *WATCHER, "RegisteredStatusNotifierItems")
+        for entry in (reply or {}).get("data", [])[:64]:
+            if not isinstance(entry, str) or "/" not in entry:
+                continue
+            service, path = entry.split("/", 1)
+            path = "/" + path
+            ident = busctl("get-property", service, path, SNI, "Id")
+            if isinstance(ident, dict) and str(ident.get("data", "")).startswith(ITEM_PREFIX):
+                self.service, self.path = service, path
+                break
+        if self.service is None:
+            return False
+        owner = busctl("call", "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                       "GetNameOwner", "s", self.service)
+        self.owner = (owner or {}).get("data", [None])[0]
+        self.load_references()
+        return True
+
+    def load_references(self):
+        pid = busctl("call", "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                     "GetConnectionUnixProcessID", "s", self.service)
+        try:
+            exe = os.readlink(f"/proc/{int(pid['data'][0])}/exe")
+        except (TypeError, KeyError, IndexError, ValueError, OSError):
+            return
+        folders = sorted(glob.glob(os.path.join(os.path.dirname(exe), IMAGE_DIR)))
+        if not folders or folders[-1] == self.image_dir:
+            return
+        self.image_dir, self.references = folders[-1], {}
+        for png in glob.glob(os.path.join(self.image_dir, "*.png")):
+            name = os.path.basename(png)[:-4]
+            if name not in STATES:
+                continue
+            try:
+                with open(png, "rb") as f:
+                    decoded = decode_png(f.read(1 << 20))
+            except OSError:
+                decoded = None
+            if decoded:
+                self.references[name] = decoded
+
+    def icon(self):
+        if self.service is None and not self.find():
+            return None
+        reply = busctl("get-property", self.service, self.path, SNI, "IconPixmap")
+        if reply is None:
+            # Discord restarted under a new name, or quit.
+            if not self.find():
+                return None
+            reply = busctl("get-property", self.service, self.path, SNI, "IconPixmap")
+        pixmaps = [p for p in (reply or {}).get("data", [])
+                   if isinstance(p, list) and len(p) == 3 and isinstance(p[2], list)
+                   and 0 < p[0] <= 256 and 0 < p[1] <= 256 and len(p[2]) == p[0] * p[1] * 4]
+        if not pixmaps:
+            return "unknown"
+        w, h, data = min(pixmaps, key=lambda p: abs(p[0] - 24))
+        return classify(w, h, argb_to_rgba(bytes(data)), self.references)
+
+
+# ---- Badge -------------------------------------------------------------------
+
+def badge_count(message):
+    """The count from a LauncherEntry Update signal for Discord, else None."""
+    try:
+        uri, props = message["payload"]["data"]
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not isinstance(uri, str) or "discord" not in uri.lower() or not isinstance(props, dict):
+        return None
+    def value(key):
+        entry = props.get(key)
+        return entry.get("data") if isinstance(entry, dict) else None
+
+    if value("count-visible") is False:
+        return 0
+    count = value("count")
+    if not isinstance(count, int) or isinstance(count, bool):
+        return None
+    return max(0, min(count, MAX_COUNT))
+
+
+# ---- Main --------------------------------------------------------------------
+
+def emit(**fields):
+    sys.stdout.write(json.dumps(fields) + "\n")
+    sys.stdout.flush()
+
+
+def main():
+    discord = Discord()
+    last_icon = None
+
+    def check_icon():
+        nonlocal last_icon
+        state = discord.icon()
+        if state is not None and state != last_icon:
+            last_icon = state
+            emit(icon=state)
+
+    monitor = subprocess.Popen(
+        ["busctl", "--user", "monitor", "--json=short",
+         "--match", "type='signal',interface='com.canonical.Unity.LauncherEntry',member='Update'",
+         "--match", "type='signal',member='NewIcon'"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+    )
+    check_icon()
+    try:
+        for line in monitor.stdout:
+            if len(line) > 1 << 20:
+                continue
+            try:
+                message = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(message, dict) or message.get("type") != "signal":
+                continue
+            member = message.get("member")
+            if member == "Update" and message.get("interface") == "com.canonical.Unity.LauncherEntry":
+                count = badge_count(message)
+                if count is not None:
+                    emit(count=count)
+            elif member == "NewIcon":
+                if discord.owner is None or message.get("sender") == discord.owner:
+                    check_icon()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        monitor.terminate()
+    return monitor.wait() or 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
