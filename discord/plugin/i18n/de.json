@@ -1,0 +1,12 @@
+{
+  "tooltip": "Discord",
+  "tooltip.with": "Discord · %1",
+  "tooltip.mentions": {
+    "one": "%1 Erwähnung",
+    "other": "%1 Erwähnungen"
+  },
+  "tooltip.unread": "ungelesene Nachrichten",
+  "tooltip.voice": "im Anruf",
+  "tooltip.muted": "stummgeschaltet",
+  "tooltip.deafened": "taub geschaltet"
+}
