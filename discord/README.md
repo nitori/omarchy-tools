@@ -1,4 +1,4 @@
-# discord-widget
+# discord
 
 Discord in the Omarchy bar, in place of its own tray icon:
 

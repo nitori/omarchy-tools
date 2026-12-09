@@ -1,0 +1,975 @@
+#!/usr/bin/env -S python3 -I
+"""jbtools: install, update, remove and launch JetBrains IDEs.
+
+Every command talks JSON on stdout so the Omarchy bar widget can follow along:
+`list`, `projects`, `clean --dry-run` and `vmoptions show` print one object,
+the others print one event per line (`progress`, `phase`, `done`, `error`).
+
+Standard library only, so the plugin works as soon as it is cloned.
+"""
+
+import hashlib
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+import urllib.request
+from pathlib import Path
+
+VERSION = "0.2.0"
+
+
+class Product:
+    def __init__(self, id, code, name, config_prefix):
+        self.id = id
+        self.code = code
+        self.name = name
+        # What the IDE's folder in ~/.config/JetBrains starts with, before the version.
+        self.config_prefix = config_prefix
+
+
+PRODUCTS = [
+    Product("idea", "IIU", "IntelliJ IDEA", "IntelliJIdea"),
+    Product("pycharm", "PCP", "PyCharm", "PyCharm"),
+    Product("webstorm", "WS", "WebStorm", "WebStorm"),
+    Product("clion", "CL", "CLion", "CLion"),
+    Product("rustrover", "RR", "RustRover", "RustRover"),
+    Product("goland", "GO", "GoLand", "GoLand"),
+    Product("phpstorm", "PS", "PhpStorm", "PhpStorm"),
+    Product("rider", "RD", "Rider", "Rider"),
+    Product("rubymine", "RM", "RubyMine", "RubyMine"),
+    Product("datagrip", "DG", "DataGrip", "DataGrip"),
+]
+
+FEED_URL = "https://data.services.jetbrains.com/products/releases"
+DOWNLOAD_HOSTS = ("https://download.jetbrains.com/", "https://download-cdn.jetbrains.com/")
+FEED_LIMIT = 4 * 1024 * 1024
+PROGRESS_EVERY = 0.15
+CONNECT_TIMEOUT = 60
+
+
+class Fail(Exception):
+    """A failure the widget shows: its message is meant for people."""
+
+
+def emit(value):
+    sys.stdout.write(json.dumps(value, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+
+# ---- Paths -------------------------------------------------------------------
+
+def home():
+    return Path(os.environ.get("HOME", ""))
+
+
+def xdg(var, fallback):
+    value = os.environ.get(var)
+    return Path(value) if value else home() / fallback
+
+
+def apps_dir():
+    return xdg("XDG_DATA_HOME", ".local/share") / "jbtools/apps"
+
+
+def cache_dir():
+    return xdg("XDG_CACHE_HOME", ".cache") / "jbtools"
+
+
+def config_dir():
+    return xdg("XDG_CONFIG_HOME", ".config")
+
+
+def desktop_file(id):
+    return xdg("XDG_DATA_HOME", ".local/share") / f"applications/jbtools-{id}.desktop"
+
+
+def product(id):
+    for p in PRODUCTS:
+        if p.id == id:
+            return p
+    raise Fail(f"unknown IDE: {id}")
+
+
+def text(value, key):
+    """A string field of a JSON object, or None."""
+    item = value.get(key) if isinstance(value, dict) else None
+    return item if isinstance(item, str) else None
+
+
+def rust_lines(content):
+    """Lines as the files are written: split on newlines only, a final one ending the last line."""
+    lines = content.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return [line[:-1] if line.endswith("\r") else line for line in lines]
+
+
+# ---- Release feed ------------------------------------------------------------
+
+class Release:
+    def __init__(self, version, build, link, checksum_link, size):
+        self.version = version
+        self.build = build
+        self.link = link
+        self.checksum_link = checksum_link
+        self.size = size
+
+
+def fetch(url):
+    request = urllib.request.Request(url, headers={"User-Agent": f"jbtools/{VERSION}"})
+    return urllib.request.urlopen(request, timeout=CONNECT_TIMEOUT)
+
+
+def feed(offline):
+    """The feed for every product, and why it is stale when the network failed.
+    A fetched feed is cached so the widget can show versions without going online."""
+    cached = cache_dir() / "releases.json"
+
+    def read_cache():
+        try:
+            return json.loads(cached.read_text())
+        except (OSError, ValueError):
+            return None
+
+    if offline:
+        return read_cache(), None
+
+    codes = ",".join(p.code for p in PRODUCTS)
+    try:
+        with fetch(f"{FEED_URL}?code={codes}&latest=true&type=release") as response:
+            value = json.loads(response.read(FEED_LIMIT))
+    except (OSError, ValueError) as error:
+        return read_cache(), f"Could not reach JetBrains: {error}"
+    try:
+        cache_dir().mkdir(parents=True, exist_ok=True)
+        cached.write_text(json.dumps(value, separators=(",", ":")))
+    except OSError:
+        pass
+    return value, None
+
+
+def plain(value):
+    """Versions end up in the widget and in file names: keep them plain."""
+    return "".join(c for c in value if c.isascii() and (c.isalnum() or c in ".-_ "))[:40]
+
+
+def trusted(link):
+    return link.startswith(DOWNLOAD_HOSTS)
+
+
+def latest(data, p):
+    releases = data.get(p.code) if isinstance(data, dict) else None
+    if not isinstance(releases, list) or not releases or not isinstance(releases[0], dict):
+        return None
+    release = releases[0]
+    target = "linuxARM64" if platform.machine() == "aarch64" else "linux"
+    downloads = release.get("downloads")
+    download = downloads.get(target) if isinstance(downloads, dict) else None
+    if not isinstance(download, dict):
+        return None
+    link, checksum_link = text(download, "link"), text(download, "checksumLink")
+    version, build = text(release, "version"), text(release, "build")
+    if None in (link, checksum_link, version, build) or not trusted(link) or not trusted(checksum_link):
+        return None
+    size = download.get("size")
+    size = size if isinstance(size, int) and not isinstance(size, bool) and size >= 0 else 0
+    return Release(plain(version), plain(build), link, checksum_link, size)
+
+
+# ---- Installed IDEs ----------------------------------------------------------
+
+class Installed:
+    def __init__(self, version, build, launcher, icon, wm_class, data_dir, vm_options_file):
+        self.version = version
+        self.build = build
+        self.launcher = launcher
+        self.icon = icon
+        self.wm_class = wm_class
+        # The IDE's folder name in ~/.config/JetBrains and friends: "RustRover2026.3".
+        self.data_dir = data_dir
+        # The name of its options file there: "rustrover64.vmoptions".
+        self.vm_options_file = vm_options_file
+
+
+def file_name_only(name):
+    """A plain name, safe to join onto a folder."""
+    return bool(name) and name not in (".", "..") and "/" not in name and name == plain(name)
+
+
+def installed_at(folder):
+    """Reads the product-info.json every JetBrains IDE ships at its root."""
+    try:
+        info = json.loads((folder / "product-info.json").read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(info, dict):
+        return None
+
+    # Paths come from the archive: only ones that stay inside the IDE's folder.
+    def inside(relative):
+        if relative is None or relative.startswith("/") or ".." in relative.split("/"):
+            return None
+        return folder / relative
+
+    entries = info.get("launch")
+    if not isinstance(entries, list) or not entries:
+        return None
+    launch = next((e for e in entries if isinstance(e, dict) and e.get("os") == "Linux"), entries[0])
+    if not isinstance(launch, dict):
+        return None
+    launcher = inside(text(launch, "launcherPath"))
+    version = text(info, "version")
+    if launcher is None or not launcher.is_file() or version is None:
+        return None
+
+    icon = inside(text(info, "svgIconPath"))
+    wm_class = plain(text(launch, "startupWmClass") or "")
+    data_dir = text(info, "dataDirectoryName")
+    vm_options = (text(launch, "vmOptionsFilePath") or "").rsplit("/", 1)[-1]
+    return Installed(
+        version=plain(version),
+        build=plain(text(info, "buildNumber") or ""),
+        launcher=launcher,
+        icon=icon if icon is not None and icon.is_file() else None,
+        wm_class=wm_class or None,
+        data_dir=data_dir if data_dir is not None and file_name_only(data_dir) else None,
+        vm_options_file=vm_options if file_name_only(vm_options) else None,
+    )
+
+
+def installed(id):
+    return installed_at(apps_dir() / id)
+
+
+def running():
+    """The IDEs with a process running out of their install folder."""
+    apps = str(apps_dir()).rstrip("/") + "/"
+    ids = set()
+    try:
+        pids = [name for name in os.listdir("/proc") if name.isascii() and name.isdigit()]
+    except OSError:
+        return ids
+    for pid in pids:
+        try:
+            exe = os.readlink(f"/proc/{pid}/exe")
+        except OSError:
+            continue
+        if exe.startswith(apps):
+            first = exe[len(apps):].split("/", 1)[0]
+            if first:
+                ids.add(first)
+    return ids
+
+
+def refuse_if_running(p):
+    if p.id in running():
+        raise Fail(f"{p.name} is running. Close it first.")
+
+
+def hyprctl(*args):
+    try:
+        result = subprocess.run(["hyprctl", *args], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return result.stdout if result.returncode == 0 else None
+
+
+def last_used_window(clients, wm_class):
+    if not isinstance(clients, list):
+        return None
+    candidates = [c for c in clients if isinstance(c, dict) and c.get("class") == wm_class]
+    if not candidates:
+        return None
+
+    def history(client):
+        value = client.get("focusHistoryID")
+        return value if isinstance(value, int) and not isinstance(value, bool) else sys.maxsize
+
+    address = min(candidates, key=history).get("address")
+    if not isinstance(address, str) or not address.startswith("0x"):
+        return None
+    if not all(c in "0123456789abcdefABCDEF" for c in address[2:]):
+        return None
+    return address
+
+
+def focus(wm_class):
+    """Brings a running IDE's window to the front: the one used last, when it
+    has several. Only Hyprland is asked."""
+    try:
+        clients = json.loads(hyprctl("clients", "-j") or "null")
+    except ValueError:
+        return False
+    address = last_used_window(clients, wm_class)
+    if address is None:
+        return False
+    # Hyprland configured in Lua takes a Lua call; older ones the plain form.
+    for args in (("dispatch", f'hl.dsp.focus({{ window = "address:{address}" }})'),
+                 ("dispatch", "focuswindow", f"address:{address}")):
+        reply = hyprctl(*args)
+        if reply is not None and reply.strip() == "ok":
+            return True
+    return False
+
+
+# ---- Commands ----------------------------------------------------------------
+
+def list_ides(offline):
+    data, error = feed(offline)
+    busy = running()
+    ides = []
+    for p in PRODUCTS:
+        new = latest(data, p)
+        have = installed(p.id)
+        update = bool(have and new and have.build and new.build and have.build != new.build)
+        ides.append({
+            "id": p.id,
+            "name": p.name,
+            "installed": have.version if have else "",
+            "latest": new.version if new else "",
+            "size": new.size if new else 0,
+            "update": update,
+            "running": p.id in busy,
+        })
+    emit({"ides": ides, "error": error})
+
+
+def install(id):
+    p = product(id)
+    # An update swaps the IDE's files; not underneath a running one.
+    refuse_if_running(p)
+    data, feed_error = feed(False)
+    release = latest(data, p)
+    if release is None:
+        raise Fail(feed_error or f"No Linux download listed for {p.name}")
+
+    apps, cache = apps_dir(), cache_dir()
+    for folder in (apps, cache):
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            raise Fail(f"{folder}: {error}")
+
+    archive = cache / f"{id}.tar.gz.part"
+    staging = apps / f".{id}.new"
+    previous = apps / f".{id}.old"
+    target = apps / id
+
+    def cleanup():
+        archive.unlink(missing_ok=True)
+        shutil.rmtree(staging, ignore_errors=True)
+
+    cleanup()
+    try:
+        digest = download(id, release, archive)
+
+        emit({"event": "phase", "id": id, "phase": "verify"})
+        if digest != checksum(release.checksum_link):
+            raise Fail("Checksum mismatch: the download is corrupt or was tampered with")
+
+        unpack(id, archive, staging)
+        unpacked = single_dir(staging)
+        if installed_at(unpacked) is None:
+            raise Fail("The archive does not look like a JetBrains IDE")
+
+        # Swap the new version in, keeping the old one until the new is in place.
+        shutil.rmtree(previous, ignore_errors=True)
+        try:
+            if target.exists():
+                target.rename(previous)
+            try:
+                unpacked.rename(target)
+            except OSError:
+                if previous.exists():
+                    previous.rename(target)
+                raise
+        except OSError as error:
+            raise Fail(str(error))
+        shutil.rmtree(previous, ignore_errors=True)
+    finally:
+        cleanup()
+
+    now = installed(id)
+    if now is None:
+        raise Fail("Installed, but the IDE could not be read back")
+    write_desktop_file(p, now)
+    apply_all()
+    emit({"event": "done", "id": id, "action": "install", "version": now.version})
+
+
+def progress(id, phase, done, total):
+    emit({"event": "progress", "id": id, "phase": phase, "done": done, "total": total})
+
+
+def download(id, release, to):
+    """Streams the archive to disk, reporting progress, and returns its SHA-256."""
+    try:
+        response = fetch(release.link)
+    except OSError as error:
+        raise Fail(str(error))
+    with response:
+        length = response.headers.get("Content-Length", "")
+        total = int(length) if length.isascii() and length.isdigit() else release.size
+        hasher = hashlib.sha256()
+        done = 0
+        reported = time.monotonic() - PROGRESS_EVERY
+        try:
+            out = open(to, "wb")
+        except OSError as error:
+            raise Fail(f"{to}: {error}")
+        with out:
+            while True:
+                try:
+                    chunk = response.read(256 * 1024)
+                except OSError as error:
+                    raise Fail(f"Download failed: {error}")
+                if not chunk:
+                    break
+                try:
+                    out.write(chunk)
+                except OSError as error:
+                    raise Fail(f"{to}: {error}")
+                hasher.update(chunk)
+                done += len(chunk)
+                if time.monotonic() - reported >= PROGRESS_EVERY:
+                    reported = time.monotonic()
+                    progress(id, "download", done, total)
+    progress(id, "download", done, max(total, done))
+    if total > 0 and done < total:
+        raise Fail("Download ended early")
+    return hasher.hexdigest()
+
+
+def checksum(link):
+    try:
+        with fetch(link) as response:
+            content = response.read(4096).decode("utf-8", "replace")
+    except OSError as error:
+        raise Fail(str(error))
+    parts = content.split()
+    value = parts[0].lower() if parts else ""
+    if len(value) == 64 and all(c in "0123456789abcdef" for c in value):
+        return value
+    raise Fail("JetBrains sent no usable checksum")
+
+
+class Counting:
+    """Counts the compressed bytes read, which is what unpacking progress is measured in."""
+
+    def __init__(self, inner, id, total):
+        self.inner = inner
+        self.id = id
+        self.done = 0
+        self.total = total
+        self.reported = time.monotonic()
+
+    def read(self, size=-1):
+        chunk = self.inner.read(size)
+        self.done += len(chunk)
+        if time.monotonic() - self.reported >= PROGRESS_EVERY:
+            self.reported = time.monotonic()
+            progress(self.id, "unpack", self.done, self.total)
+        return chunk
+
+
+def unpack(id, archive, into):
+    try:
+        total = archive.stat().st_size
+        progress(id, "unpack", 0, total)
+        into.mkdir(parents=True, exist_ok=True)
+        with open(archive, "rb") as raw:
+            # Streamed, and the "data" filter refuses entries that would land
+            # outside `into` or link out of it.
+            with tarfile.open(fileobj=Counting(raw, id, total), mode="r|gz") as tar:
+                tar.extractall(into, filter="data")
+    except (OSError, tarfile.TarError) as error:
+        raise Fail(f"Unpacking failed: {error}")
+    progress(id, "unpack", total, total)
+
+
+def single_dir(parent):
+    try:
+        dirs = [entry for entry in parent.iterdir() if entry.is_dir()]
+    except OSError as error:
+        raise Fail(str(error))
+    if len(dirs) != 1:
+        raise Fail("The archive has an unexpected layout")
+    return dirs[0]
+
+
+def write_desktop_file(p, ide):
+    path = desktop_file(p.id)
+    entry = (
+        "[Desktop Entry]\nType=Application\n"
+        f"Name={p.name}\nComment=Installed by jbtools\n"
+        f'Exec="{ide.launcher}" %f\n'
+        "Terminal=false\nStartupNotify=true\nCategories=Development;IDE;\n"
+    )
+    if ide.icon:
+        entry += f"Icon={ide.icon}\n"
+    if ide.wm_class:
+        entry += f"StartupWMClass={ide.wm_class}\n"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(entry)
+    except OSError as error:
+        raise Fail(f"{path}: {error}")
+
+
+def remove(id):
+    refuse_if_running(product(id))
+    folder = apps_dir() / id
+    if folder.exists():
+        try:
+            shutil.rmtree(folder)
+        except OSError as error:
+            raise Fail(f"{folder}: {error}")
+    desktop_file(id).unlink(missing_ok=True)
+    emit({"event": "done", "id": id, "action": "remove"})
+
+
+def spawn(argv, quiet=True):
+    """Starts a program in its own process group, so it outlives whoever asked for it."""
+    null = subprocess.DEVNULL
+    subprocess.Popen(argv, stdin=null, stdout=null if quiet else None, stderr=null if quiet else None,
+                     process_group=0)
+
+
+def launch(id, project=None):
+    product(id)
+    ide = installed(id)
+    if ide is None:
+        raise Fail("Not installed")
+    apply_all()
+
+    # Already running and nothing to open: show its window instead.
+    if project is None and id in running() and ide.wm_class and focus(ide.wm_class):
+        emit({"event": "done", "id": id, "action": "focus"})
+        return
+
+    argv = [str(ide.launcher)]
+    if project is not None:
+        if not project.startswith("/") or not os.path.exists(project):
+            raise Fail(f"No such project: {project}")
+        argv.append(project)
+    try:
+        spawn(argv)
+    except OSError as error:
+        raise Fail(f"{ide.launcher}: {error}")
+    emit({"event": "done", "id": id, "action": "launch"})
+
+
+# ---- Recent projects ---------------------------------------------------------
+
+PROJECT_LIMIT = 60
+
+
+def config_product(name):
+    """The product a folder in ~/.config/JetBrains belongs to: "PyCharm2026.3",
+    but not "PyCharmCE2024.1"."""
+    for p in PRODUCTS:
+        rest = name[len(p.config_prefix):] if name.startswith(p.config_prefix) else ""
+        if rest[:1].isascii() and rest[:1].isdigit():
+            return p
+    return None
+
+
+def projects():
+    """The projects the installed IDEs opened last, newest first, read from each
+    IDE's own recentProjects.xml (recentSolutions.xml for Rider)."""
+    config = config_dir() / "JetBrains"
+    home_dir = str(home())
+    found = {}  # (path, ide id) -> [path, product, last opened in ms]
+    try:
+        folders = sorted(config.iterdir())
+    except OSError:
+        folders = []
+    for folder in folders:
+        p = config_product(folder.name)
+        if p is None or installed(p.id) is None:
+            continue
+        for name in ("recentProjects.xml", "recentSolutions.xml"):
+            try:
+                xml = (folder / "options" / name).read_text(errors="replace")
+            except OSError:
+                continue
+            for path, opened in recent_entries(xml):
+                path = path.replace("$USER_HOME$", home_dir)
+                entry = found.setdefault((path, p.id), [path, p, opened])
+                entry[2] = max(entry[2], opened)
+
+    entries = [e for e in found.values() if e[0].startswith("/") and os.path.exists(e[0])]
+    entries.sort(key=lambda e: e[0])
+    entries.sort(key=lambda e: e[2], reverse=True)
+    emit({"projects": [{
+        "path": path,
+        "name": os.path.basename(path.rstrip("/")) or path,
+        "ide": p.id,
+        "ideName": p.name,
+        "opened": opened,
+    } for path, p, opened in entries[:PROJECT_LIMIT]]})
+
+
+def recent_entries(xml):
+    """Every <entry key="path"> of a recent-projects file with the newest
+    timestamp inside it. The files are simple and machine-written, so they are
+    scanned rather than parsed."""
+    entries = []
+    for chunk in xml.split('<entry key="')[1:]:
+        key, quote, body = chunk.partition('"')
+        if not quote:
+            continue
+        newest = 0
+        for option in ("activationTimestamp", "projectOpenTimestamp"):
+            _, found, after = body.partition(f'name="{option}" value="')
+            value = after.partition('"')[0] if found else ""
+            if value.isascii() and value.isdigit():
+                newest = max(newest, int(value))
+        entries.append((unescape(key), newest))
+    return entries
+
+
+def unescape(value):
+    return (value.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", '"')
+            .replace("&apos;", "'").replace("&amp;", "&"))
+
+
+# ---- Cleaning up -------------------------------------------------------------
+#
+# Each major version of an IDE gets its own folders: settings in
+# ~/.config/JetBrains, caches in ~/.cache/JetBrains and plugins in
+# ~/.local/share/JetBrains. After an upgrade the old ones stay.
+#
+# Settings are never touched: a newer version finds them there and offers to
+# import them. The old caches and plugins go only once the installed version
+# has settings of its own, which means it has been started and has imported
+# what it wanted (plugins included).
+
+def folder_version(p, folder):
+    """"RustRover2026.3" -> [2026, 3]; nothing for another product's folder,
+    such as "PyCharmCE2024.1" when looking for PyCharm."""
+    if not folder.startswith(p.config_prefix):
+        return None
+    version = folder[len(p.config_prefix):]
+    parts = version.split(".")
+    if not all(part.isascii() and part.isdigit() for part in parts):
+        return None
+    return [int(part) for part in parts]
+
+
+def dir_size(folder):
+    """Bytes on disk under a folder, without following links out of it."""
+    total, pending = 0, [folder]
+    while pending:
+        try:
+            entries = list(os.scandir(pending.pop()))
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append(entry.path)
+                else:
+                    total += entry.stat(follow_symlinks=False).st_size
+            except OSError:
+                continue
+    return total
+
+
+def leftovers():
+    config = config_dir() / "JetBrains"
+    places = (("cache", xdg("XDG_CACHE_HOME", ".cache") / "JetBrains"),
+              ("plugins", xdg("XDG_DATA_HOME", ".local/share") / "JetBrains"))
+    found = []
+    for p in PRODUCTS:
+        # Only IDEs installed here: an IDE from elsewhere may still use its folders.
+        ide = installed(p.id)
+        current = ide.data_dir if ide else None
+        current_version = folder_version(p, current) if current else None
+        if current_version is None:
+            continue
+        imported = (config / current).is_dir()
+        for kind, place in places:
+            try:
+                entries = sorted(os.scandir(place), key=lambda e: e.name)
+            except OSError:
+                continue
+            for entry in entries:
+                version = folder_version(p, entry.name)
+                # A real folder, not a link to somewhere else.
+                if version is None or version >= current_version or not entry.is_dir(follow_symlinks=False):
+                    continue
+                found.append({"product": p, "kind": kind, "path": Path(entry.path),
+                              "size": dir_size(entry.path), "reclaimable": imported})
+    return found
+
+
+def clean(dry_run):
+    items = leftovers()
+
+    def total(reclaimable):
+        return sum(item["size"] for item in items if item["reclaimable"] == reclaimable)
+
+    if dry_run:
+        emit({"items": [{
+            "ide": item["product"].id,
+            "name": item["product"].name,
+            "kind": item["kind"],
+            "folder": item["path"].name,
+            "path": str(item["path"]),
+            "size": item["size"],
+            "reclaimable": item["reclaimable"],
+        } for item in items], "reclaimable": total(True), "kept": total(False)})
+        return
+
+    freed = 0
+    for item in items:
+        if not item["reclaimable"]:
+            continue
+        try:
+            shutil.rmtree(item["path"])
+        except OSError as error:
+            raise Fail(f"{item['path']}: {error}")
+        freed += item["size"]
+    emit({"event": "done", "action": "clean", "freed": freed})
+
+
+# ---- JVM options -------------------------------------------------------------
+#
+# They live in plain files, one option per line, in ~/.config/jbtools/vmoptions/:
+# default.vmoptions and <ide>.vmoptions. An IDE's own options win over the
+# defaults.
+#
+# JetBrains IDEs read extra options from a file in their settings folder
+# (~/.config/JetBrains/RustRover2026.3/rustrover64.vmoptions). jbtools keeps a
+# marked block at the end of that file and leaves the rest of it alone, so
+# options set from inside the IDE survive. The settings folder is never created
+# here: an IDE that finds one skips its offer to import settings from the
+# previous version. Until its first start the options simply wait.
+
+BEGIN = "# jbtools:begin - managed by jbtools, edits here are overwritten"
+END = "# jbtools:end"
+HEADER = ("# JVM options set through jbtools, one per line. Lines starting with # are ignored.\n"
+          "# They take effect the next time the IDE starts.\n")
+
+
+def scope_file(scope):
+    if scope != "default":
+        product(scope)
+    return config_dir() / f"jbtools/vmoptions/{scope}.vmoptions"
+
+
+def options(scope):
+    """The options in a scope's file: no comments, no blanks, nothing that is not an option."""
+    try:
+        content = scope_file(scope).read_text(errors="replace")
+    except (OSError, Fail):
+        return []
+    result = []
+    for line in rust_lines(content):
+        line = line.strip()
+        if line.startswith("-") and len(line) <= 400 and not any(ord(c) < 32 or 127 <= ord(c) < 160 for c in line):
+            result.append(line)
+    return result
+
+
+def key(option):
+    """What makes two options the same setting: -Xmx2g and -Xmx8g, -XX:+Foo and
+    -XX:-Foo, -Dkey=a and -Dkey=b."""
+    for prefix in ("-Xmx", "-Xms", "-Xss", "-Xmn"):
+        if option.startswith(prefix):
+            return prefix
+    if option.startswith("-XX:"):
+        return "-XX:" + option[4:].lstrip("+-").split("=", 1)[0]
+    if option.startswith("-D"):
+        return option.split("=", 1)[0]
+    return option
+
+
+def merged(id):
+    """The defaults with the IDE's own options laid over them."""
+    result = []
+    for option in options("default") + options(id):
+        for i, existing in enumerate(result):
+            if key(existing) == key(option):
+                result[i] = option
+                break
+        else:
+            result.append(option)
+    return result
+
+
+def heap_of(opts):
+    for option in reversed(opts):
+        if option.startswith("-Xmx"):
+            return plain(option[4:])
+    return ""
+
+
+def vm_target(ide):
+    """Where the IDE reads its extra options from, when its settings folder exists."""
+    if not ide.data_dir or not ide.vm_options_file:
+        return None
+    folder = config_dir() / "JetBrains" / ide.data_dir
+    return folder / ide.vm_options_file if folder.is_dir() else None
+
+
+def apply(id):
+    """"applied", "pending" (the IDE has not been started yet) or "none"."""
+    ide = installed(id)
+    if ide is None:
+        return "none"
+    wanted = merged(id)
+    path = vm_target(ide)
+    if path is None:
+        return "pending" if wanted else "none"
+
+    try:
+        existing = path.read_text(errors="replace")
+    except OSError:
+        existing = ""
+    lines, inside = [], False
+    for line in rust_lines(existing):
+        if line.startswith("# jbtools:begin"):
+            inside = True
+        elif line.startswith("# jbtools:end"):
+            inside = False
+        elif not inside:
+            lines.append(line)
+    while lines and not lines[-1].strip():
+        lines.pop()
+
+    content = "\n".join(lines)
+    if content:
+        content += "\n"
+    if wanted:
+        # Last in the file, so these win over an earlier line for the same setting.
+        content += BEGIN + "\n" + "\n".join(wanted) + "\n" + END + "\n"
+    if content != existing and not (not content and not path.exists()):
+        try:
+            path.write_text(content)
+        except OSError:
+            pass
+    return "applied" if wanted else "none"
+
+
+def apply_all():
+    """Brings every installed IDE's options file up to date. Cheap, and called
+    whenever something may have changed: an install, a launch, an edit."""
+    for p in PRODUCTS:
+        apply(p.id)
+
+
+def show():
+    defaults = options("default")
+    scopes = [{"id": "default", "name": "", "heap": heap_of(defaults), "count": len(defaults), "state": ""}]
+    for p in PRODUCTS:
+        if installed(p.id) is None:
+            continue
+        own = options(p.id)
+        scopes.append({"id": p.id, "name": p.name, "heap": heap_of(own), "count": len(own), "state": apply(p.id)})
+    emit({"scopes": scopes})
+
+
+def ensure_file(scope):
+    path = scope_file(scope)
+    if not path.exists():
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(HEADER)
+        except OSError as error:
+            raise Fail(f"{path}: {error}")
+    return path
+
+
+def set_heap(scope, size):
+    """Sets the maximum heap for a scope, or with "none" leaves it to the next
+    scope down: the defaults, then the IDE's own built-in value."""
+    size = size.lower()
+    digits = size[:-1]
+    valid = 2 <= len(size) <= 7 and size[-1:] in ("m", "g") and digits.isascii() and digits.isdigit()
+    if size != "none" and not valid:
+        raise Fail(f"Not a heap size: {size} (use something like 4g or 2048m)")
+
+    path = ensure_file(scope)
+    try:
+        lines = [line for line in rust_lines(path.read_text(errors="replace")) if not line.strip().startswith("-Xmx")]
+        if size != "none":
+            lines.append(f"-Xmx{size}")
+        path.write_text("\n".join(lines) + "\n")
+    except OSError as error:
+        raise Fail(f"{path}: {error}")
+
+
+def edit(scope):
+    path = ensure_file(scope)
+    try:
+        spawn(["omarchy-launch-editor", str(path)])
+    except OSError:
+        try:
+            spawn(["xdg-open", str(path)], quiet=False)
+        except OSError as error:
+            raise Fail(f"Could not open an editor: {error}")
+    emit({"event": "done", "action": "edit", "path": str(path)})
+
+
+def vmoptions(args):
+    arg = (args + ["", "", ""])
+    if arg[0] == "show":
+        show()
+    elif arg[0] == "apply":
+        apply_all()
+        emit({"event": "done", "action": "vmoptions"})
+    elif arg[0] == "heap":
+        set_heap(arg[1], arg[2])
+        apply_all()
+        emit({"event": "done", "action": "vmoptions"})
+    elif arg[0] == "edit":
+        edit(arg[1])
+    else:
+        raise Fail("usage: jbtools vmoptions show | apply | heap <default|ide> <size|none> | edit <default|ide>")
+
+
+# ---- Main --------------------------------------------------------------------
+
+USAGE = ("usage: jbtools list [--offline] | install <ide> | update <ide> | remove <ide> | launch <ide> | "
+         "projects | open <ide> <path> | clean [--dry-run] | vmoptions ...")
+
+
+def main(args):
+    arg = args + ["", "", ""]
+    command, id = arg[0], arg[1]
+    commands = {
+        "list": lambda: list_ides("--offline" in args),
+        "install": lambda: install(id),
+        "update": lambda: install(id),
+        "remove": lambda: remove(id),
+        "launch": lambda: launch(id),
+        "open": lambda: launch(id, arg[2]),
+        "projects": projects,
+        "clean": lambda: clean("--dry-run" in args),
+        "vmoptions": lambda: vmoptions(args[1:]),
+    }
+    if command not in commands:
+        print(USAGE, file=sys.stderr)
+        print("ides: " + ", ".join(p.id for p in PRODUCTS), file=sys.stderr)
+        return 2
+    try:
+        commands[command]()
+    except Fail as error:
+        emit({"event": "error", "id": id, "message": str(error)})
+        return 1
+    except Exception as error:  # Anything unexpected still reaches the widget as an error.
+        emit({"event": "error", "id": id, "message": f"{type(error).__name__}: {error}"})
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
