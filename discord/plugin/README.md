@@ -11,15 +11,14 @@ It only appears while Discord runs.
 ## Install
 
 ```bash
-./install.sh
+omarchy plugin add https://github.com/nitori/omarchy-discord
 omarchy bar put nitori.discord --after omarchy.tray
 omarchy bar set omarchy.tray hidden '["discord_status_icon_1"]' --json
-omarchy restart shell
 ```
 
-The last `bar set` hides Discord's own tray icon. The widget still uses it for clicks and the menu, so leave Discord's tray icon on in Discord. To get it back: `omarchy bar set omarchy.tray hidden '[]' --json`.
+The last `bar set` hides Discord's own tray icon. The widget still uses it for clicks and the menu, so leave Discord's tray icon on in Discord. To get it back: `omarchy bar set omarchy.tray hidden '[]' --json`. `omarchy plugin update` brings the widget up to date later.
 
-The plugin folder is a symlink, so the shell does not pick up edits on its own: run `omarchy restart shell` after changing it.
+This repository is published from the `discord/plugin` folder of [omarchy-tools](https://github.com/nitori/omarchy-tools), where the tests live and changes are made. Working from a clone of that, `discord/install.sh` links the plugin into `~/.config/omarchy/plugins/nitori.discord` instead; the shell does not hot-reload a linked plugin, so run `omarchy restart shell` after changing it.
 
 ## Using it
 
@@ -31,7 +30,7 @@ The plugin folder is a symlink, so the shell does not pick up edits on its own: 
 
 ## How it knows
 
-Discord tells the desktop about mentions and DMs only through the Unity launcher badge (`com.canonical.Unity.LauncherEntry`), and about everything else only by swapping its tray picture, without saying what the picture means. `plugin/bin/discord-watch` listens to both on the session bus and prints a JSON line when something changes:
+Discord tells the desktop about mentions and DMs only through the Unity launcher badge (`com.canonical.Unity.LauncherEntry`), and about everything else only by swapping its tray picture, without saying what the picture means. `bin/discord-watch` listens to both on the session bus and prints a JSON line when something changes:
 
 ```json
 {"count": 3}
@@ -40,7 +39,7 @@ Discord tells the desktop about mentions and DMs only through the Unity launcher
 
 The icon is one of `plain`, `unread`, `connected`, `speaking`, `muted`, `deafened` and `unknown`. It is found by comparing the tray picture with the tray images in Discord's own install, with a guess from the colours if none matches (after a Discord redesign, say).
 
-The helper only needs Python's standard library and `busctl`. Tests: `python3 -I -m unittest discover -s tests`.
+The helper only needs Python's standard library and `busctl`.
 
 ## Limits
 

@@ -1,0 +1,66 @@
+# Publishes each tool's plugin/ folder, with its history, to a repository of
+# its own, so it can be installed with `omarchy plugin add <url>`.
+#
+# git subtree split turns the same history into the same commits every time,
+# so each publish is a plain fast-forward push and a tool that did not change
+# pushes nothing new. Each target repository has a deploy key with write
+# access; its private half is a secret here.
+
+name: Publish plugins
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - tool: jbtools
+            repo: nitori/omarchy-jbtools
+            key: DEPLOY_KEY_JBTOOLS
+          - tool: discord
+            repo: nitori/omarchy-discord
+            key: DEPLOY_KEY_DISCORD
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Test
+        run: python3 -I -m unittest discover -s ${{ matrix.tool }}/tests -v
+
+      - name: Split out ${{ matrix.tool }}/plugin
+        run: git subtree split --prefix=${{ matrix.tool }}/plugin --branch=publish
+
+      - name: Push to ${{ matrix.repo }}
+        env:
+          DEPLOY_KEY: ${{ secrets[matrix.key] }}
+        run: |
+          if [ -z "$DEPLOY_KEY" ]; then
+            echo "::error::The secret ${{ matrix.key }} is missing"
+            exit 1
+          fi
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          # GitHub's published host key, so the push goes nowhere else.
+          echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > ~/.ssh/known_hosts
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts"
+          git push "git@github.com:${{ matrix.repo }}.git" publish:main
