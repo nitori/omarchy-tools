@@ -2,7 +2,7 @@
 
 JetBrains IDEs in the Omarchy bar: install, update, launch and remove them, see which are running, reopen their recent projects, set their JVM options, and free the space old versions leave behind. A small stand-in for the JetBrains Toolbox app, without the account features.
 
-- `src/` is the helper, a Rust CLI that does the work.
+- `plugin/bin/jbtools` is the helper, a Python script (standard library only) that does the work.
 - `plugin/` is the bar widget, an Omarchy shell plugin in QML that runs the helper and draws what it reports.
 
 ## Install
@@ -12,7 +12,7 @@ JetBrains IDEs in the Omarchy bar: install, update, launch and remove them, see 
 omarchy bar put nitori.jbtools --section right
 ```
 
-`install.sh` builds the helper, copies it to `plugin/bin/jbtools` and links `plugin/` into `~/.config/omarchy/plugins/nitori.jbtools`. Run it again after changing the Rust code.
+`install.sh` runs the tests and links `plugin/` into `~/.config/omarchy/plugins/nitori.jbtools`. Nothing needs building: the helper is a Python script that only uses the standard library.
 
 The plugin folder is a symlink, so the shell does not hot-reload edits to the QML. After changing it, run `omarchy restart shell`.
 
@@ -84,7 +84,9 @@ Install events look like this:
 {"event":"error","id":"rustrover","message":"..."}
 ```
 
-Downloads come only from `download.jetbrains.com`, and an archive whose checksum does not match is thrown away.
+Downloads come only from `download.jetbrains.com`, an archive whose checksum does not match is thrown away, and unpacking refuses entries that would land outside the IDE's folder.
+
+Tests: `python3 -I -m unittest discover -s tests`.
 
 ## Not yet
 
