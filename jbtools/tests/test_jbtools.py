@@ -116,6 +116,13 @@ class Projects(unittest.TestCase):
             </RecentProjectMetaInfo>
           </value>
         </entry>
+        <entry key="$USER_HOME$/PycharmProjects/PyCharmHome">
+          <value>
+            <RecentProjectMetaInfo frameTitle="PyCharm Home" hidden="true" projectWorkspaceId="y">
+              <option name="activationTimestamp" value="300" />
+            </RecentProjectMetaInfo>
+          </value>
+        </entry>
         <entry key="/srv/old">
           <value><RecentProjectMetaInfo><option name="projectOpenTimestamp" value="50" /></RecentProjectMetaInfo></value>
         </entry>

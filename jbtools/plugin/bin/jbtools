@@ -619,11 +619,15 @@ def projects():
 def recent_entries(xml):
     """Every <entry key="path"> of a recent-projects file with the newest
     timestamp inside it. The files are simple and machine-written, so they are
-    scanned rather than parsed."""
+    scanned rather than parsed. Entries the IDE marks hidden, such as PyCharm's
+    "PyCharm Home" welcome project, are left out as the IDE leaves them out."""
     entries = []
     for chunk in xml.split('<entry key="')[1:]:
         key, quote, body = chunk.partition('"')
         if not quote:
+            continue
+        _, found, info = body.partition("<RecentProjectMetaInfo")
+        if found and ' hidden="true"' in info.partition(">")[0]:
             continue
         newest = 0
         for option in ("activationTimestamp", "projectOpenTimestamp"):
